@@ -1,0 +1,73 @@
+# Nombre del workflow, se mostrará en la pestaña "Actions" de GitHub.
+name: Terraform Plan
+
+# Disparador (trigger): Este workflow se ejecuta automáticamente cada vez que se
+# abre o se actualiza un Pull Request dirigido a las ramas 'dev', 'staging' o 'main'.
+on:
+  pull_request:
+    branches: [dev, staging, main]
+
+# Permisos: Otorga al token del workflow únicamente los permisos de lectura
+# necesarios para hacer checkout del código. Sigue el principio de mínimo privilegio.
+permissions:
+  contents: read
+
+jobs:
+  # --- JOB: plan -------------------------------------------------------------
+  # Este job se encarga de validar el código y generar un plan de ejecución.
+  plan:
+    # Nombre dinámico del job que se mostrará en la UI de GitHub.
+    # Ejemplo: "Terraform Plan (main)" si el PR es a la rama main.
+    name: Terraform Plan (${{ github.base_ref }})
+    runs-on: ubuntu-latest
+
+    # Entorno de GitHub: Selecciona dinámicamente el entorno ('dev', 'staging' o 'prod')
+    # basándose en la rama de destino del PR. Esto es CRUCIAL para que el workflow
+    # pueda acceder a los secretos correctos (ej. secrets.AWS_DEPLOY_ROLE_ARN)
+    # definidos para cada entorno en la configuración del repositorio.
+    # - Si la rama es 'main', usa el entorno 'prod'.
+    # - Si la rama es 'staging', usa el entorno 'staging'.
+    # - Para cualquier otra (en este caso 'dev'), usa el entorno 'dev'.
+    environment: ${{ github.base_ref == 'main' && 'prod' || (github.base_ref == 'staging' && 'staging' || 'dev') }}
+
+    # Variables de entorno para los pasos del job.
+    env:
+      # Define la variable ENVIRONMENT con el nombre del entorno actual.
+      ENVIRONMENT: ${{ github.base_ref == 'main' && 'prod' || (github.base_ref == 'staging' && 'staging' || 'dev') }}
+      # Define el directorio de trabajo de Terraform según el entorno.
+      TF_WORKING_DIR: environments/${{ github.base_ref == 'main' && 'prod' || (github.base_ref == 'staging' && 'staging' || 'dev') }}
+
+    steps:
+      - name: "Checkout: Descargar el código del repositorio"
+      - uses: actions/checkout@v4
+
+      - name: "Setup Terraform: Instalar la versión de Terraform especificada"
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: "Configure AWS Credentials: Asumir el rol de despliegue"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: "Terraform Init: Inicializar el backend y los providers"
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      - name: "Terraform Validate: Comprobar la sintaxis del código"
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      - name: "Terraform Plan: Generar el plan de ejecución"
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        # El argumento '-out=tfplan' guarda el plan en un archivo binario.
+        # Esto garantiza que lo que se aplique sea exactamente lo que se ve aquí.
+        run: terraform plan -out=tfplan
+
+      - name: "Upload Plan Artifact: Subir el plan como artefacto"
+        uses: actions/upload-artifact@v4
+        with:
+          # El artefacto se nombra según el entorno para evitar colisiones.
+          name: tfplan-${{ env.ENVIRONMENT }}
+          # Se especifica la ruta del archivo de plan que se va a subir.
+          path: ${{ env.TF_WORKING_DIR }}/tfplan

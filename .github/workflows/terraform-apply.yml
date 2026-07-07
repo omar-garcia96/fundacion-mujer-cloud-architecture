@@ -1,0 +1,70 @@
+# Nombre del workflow, se mostrará en la pestaña "Actions" de GitHub.
+name: Terraform Apply
+
+# Disparador (trigger): Este workflow se ejecuta automáticamente cuando se CIERRA
+# un Pull Request que estaba dirigido a las ramas 'dev', 'staging' o 'main'.
+on:
+  pull_request:
+    branches: [dev, staging, main]
+    types: [closed]
+
+jobs:
+  # --- JOB: apply ------------------------------------------------------------
+  # Este job se encarga de aplicar un plan de Terraform previamente generado.
+  apply:
+    # Condición clave: El job SOLO se ejecutará si el Pull Request fue fusionado (merged).
+    # Si el PR se cierra sin fusionar, el job se omite (skipped).
+    if: github.event.pull_request.merged == true
+    # Nombre dinámico del job que se mostrará en la UI de GitHub.
+    name: Terraform Apply (${{ github.base_ref }})
+    runs-on: ubuntu-latest
+
+    # Entorno de GitHub: Selecciona dinámicamente el entorno ('dev', 'staging' o 'prod')
+    # basándose en la rama a la que se fusionó el PR. Esto permite:
+    # 1. Usar los secretos correctos para cada ambiente.
+    # 2. Aplicar reglas de protección, como la aprobación manual obligatoria para 'prod',
+    #    que se configura en "Settings > Environments" del repositorio.
+    environment: ${{ github.base_ref == 'main' && 'prod' || (github.base_ref == 'staging' && 'staging' || 'dev') }}
+
+    # Variables de entorno para los pasos del job.
+    env:
+      # Define la variable ENVIRONMENT con el nombre del entorno actual.
+      ENVIRONMENT: ${{ github.base_ref == 'main' && 'prod' || (github.base_ref == 'staging' && 'staging' || 'dev') }}
+      # Define el directorio de trabajo de Terraform según el entorno.
+      TF_WORKING_DIR: environments/${{ github.base_ref == 'main' && 'prod' || (github.base_ref == 'staging' && 'staging' || 'dev') }}
+
+    steps:
+      - name: "Checkout: Descargar el código del repositorio"
+      - uses: actions/checkout@v4
+
+      - name: "Download Plan Artifact: Descargar el plan del PR"
+        # Esta acción es crucial: descarga un artefacto de una ejecución de workflow diferente.
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          # Especifica que el artefacto proviene del workflow 'terraform-plan.yml'.
+          workflow: terraform-plan.yml
+          # Busca la ejecución de ese workflow que corresponde al número del PR que se acaba de fusionar.
+          pr: ${{ github.event.pull_request.number }}
+          # Descarga el artefacto con el nombre correspondiente al entorno de destino.
+          name: tfplan-${{ env.ENVIRONMENT }}
+          # Coloca el archivo 'tfplan' descargado en el directorio de trabajo correcto.
+          path: ${{ env.TF_WORKING_DIR }}
+
+      - name: "Setup Terraform: Instalar la versión de Terraform especificada"
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: "Configure AWS Credentials: Asumir el rol de despliegue"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: "Terraform Init: Inicializar el backend y los providers"
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      - name: "Terraform Apply: Aplicar el plan descargado"
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        # Ejecuta 'apply' directamente sobre el archivo 'tfplan'.
+        # Esto es seguro y no interactivo, ya que aplica exactamente lo que se planeó.
+        run: terraform apply tfplan
